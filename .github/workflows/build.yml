@@ -1,0 +1,38 @@
+name: Build JBHook.dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build universal dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p artifacts
+          clang -dynamiclib \
+            -arch arm64 \
+            -arch arm64e \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -framework Foundation \
+            -Os \
+            -Wl,-dead_strip \
+            -Wl,-install_name,@executable_path/Frameworks/JBHook.dylib \
+            -o artifacts/JBHook.dylib \
+            tweak/JBHook.m
+
+      - name: Verify
+        run: |
+          lipo -info artifacts/JBHook.dylib
+          ls -lh artifacts/JBHook.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JBHook-dylib
+          path: artifacts/JBHook.dylib
