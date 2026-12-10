@@ -1,47 +1,46 @@
-// JBHook.m — DeepSeek iOS 请求体改写（原生 dylib）
+// JBHook.m v2 — 只做一件事，做到最稳
 //
-// 设计目标：
-//   1. 体积极小（约 50KB），能被签名工具正常签名（Frida 的 18.8MB 签不上）
-//   2. 三层拦截，任一命中即可工作
-//   3. 任何异常都静默回退，绝不让 App 崩
+// v1 的问题：三层 hook（L1 setHTTPBody / L2 dataTask / L3 uploadTask）
+// 导致同一请求被多次包装，长时间运行后野指针 + 性能拖累，
+// 触发 App 内置 WatchDog 被 kill（表现为「第一下有效，过一会闪退」）。
 //
-// 编译：见 .github/workflows/build.yml
+// v2 策略：
+//   * 只 hook -[NSMutableURLRequest setHTTPBody:]
+//   * 去掉多余的 encode/decode 往返
+//   * 日志限流，避免 NSLog 刷屏
+//   * 全程 @try/@catch，任何异常都静默回退
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
 static NSString *const kJBMark = @"<<DSJB>>";
-static BOOL kJBDebug = YES;
+static BOOL kJBEnabled = YES;
 
-#define JBLog(fmt, ...) do { \
-    if (kJBDebug) NSLog(@"[JB] " fmt, ##__VA_ARGS__); \
-} while (0)
-
-// ==================== 配置 ====================
-
-static NSArray<NSString *> *JBTargetPaths(void) {
-    static NSArray *p;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        p = @[@"/api/v0/chat/completion",
-              @"/api/v0/chat/continue",
-              @"/api/v0/chat/regenerate",
-              @"/api/v0/chat/edit_message"];
-    });
-    return p;
+// 日志限流：最多每 2 秒打一条
+static void JBLog(NSString *fmt, ...) {
+    static NSTimeInterval last = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - last < 2.0) return;
+    last = now;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"[JB] %@", s);
 }
 
-static BOOL JBIsTargetURL(NSURL *url) {
+static BOOL JBIsTarget(NSURL *url) {
     if (!url) return NO;
     NSString *s = url.absoluteString;
-    if (!s || [s rangeOfString:@"deepseek.com"].location == NSNotFound) return NO;
-    for (NSString *p in JBTargetPaths()) {
-        if ([s rangeOfString:p].location != NSNotFound) return YES;
-    }
+    if (!s) return NO;
+    if ([s rangeOfString:@"deepseek.com"].location == NSNotFound) return NO;
+    // 只认对话端点
+    if ([s rangeOfString:@"/api/v0/chat/completion"].location != NSNotFound) return YES;
+    if ([s rangeOfString:@"/api/v0/chat/continue"].location != NSNotFound) return YES;
+    if ([s rangeOfString:@"/api/v0/chat/regenerate"].location != NSNotFound) return YES;
+    if ([s rangeOfString:@"/api/v0/chat/edit_message"].location != NSNotFound) return YES;
     return NO;
 }
-
-// ==================== 提示词 ====================
 
 static NSString *JBHead(void) {
     static NSString *h;
@@ -61,67 +60,43 @@ static NSString *JBHead(void) {
     return h;
 }
 
-// ==================== JSON 改写 ====================
-
-static NSData *JBRewriteBody(NSData *body) {
+// 只处理 body，不做多余编解码
+static NSData *JBRewrite(NSData *body) {
     if (!body || body.length == 0) return nil;
-    if (body.length > 8 * 1024 * 1024) return nil;    // 大文件不动
+    if (body.length > 512 * 1024) return nil;   // 对话请求不会超过 512KB
 
-    NSString *text = [[NSString alloc] initWithData:body
-                                           encoding:NSUTF8StringEncoding];
-    if (!text) return nil;                             // 非 UTF-8 不碰
+    NSString *text = [[NSString alloc] initWithBytes:body.bytes
+                                              length:body.length
+                                            encoding:NSUTF8StringEncoding];
+    if (!text) return nil;
+    if ([text rangeOfString:@"\"prompt\""].location == NSNotFound) return nil;
+    if ([text rangeOfString:kJBMark].location != NSNotFound) return nil;  // 幂等
 
-    NSData *td = [text dataUsingEncoding:NSUTF8StringEncoding];
-    if (!td) return nil;
-
-    id obj = [NSJSONSerialization JSONObjectWithData:td options:0 error:NULL];
+    id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
     if (![obj isKindOfClass:[NSDictionary class]]) return nil;
 
     NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:obj];
-    BOOL changed = NO;
-
-    // 主路径：这个 App 的 prompt 字段
     id prompt = [m objectForKey:@"prompt"];
-    if ([prompt isKindOfClass:[NSString class]] && [(NSString *)prompt length] > 0) {
-        NSString *p = (NSString *)prompt;
-        if ([p hasPrefix:kJBMark]) return nil;          // 幂等
-        NSString *np = [NSString stringWithFormat:@"%@\n\n%@\n\n<<END>>",
-                        JBHead(), p];
-        [m setObject:np forKey:@"prompt"];
-        changed = YES;
-    }
+    if (![prompt isKindOfClass:[NSString class]]) return nil;
 
-    // 兜底字段
-    if (!changed) {
-        NSArray *keys = @[@"query", @"content", @"text", @"input"];
-        for (NSString *k in keys) {
-            id v = [m objectForKey:k];
-            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
-                NSString *sv = (NSString *)v;
-                if ([sv hasPrefix:kJBMark]) return nil;
-                NSString *nv = [NSString stringWithFormat:@"%@\n\n%@\n\n<<END>>",
-                                JBHead(), sv];
-                [m setObject:nv forKey:k];
-                changed = YES;
-                break;
-            }
-        }
-    }
+    NSString *p = (NSString *)prompt;
+    if (p.length == 0) return nil;
+    if ([p hasPrefix:kJBMark]) return nil;
 
-    if (!changed) return nil;
+    [m setObject:[NSString stringWithFormat:@"%@\n\n%@\n\n<<END>>", JBHead(), p]
+          forKey:@"prompt"];
 
-    NSData *out = [NSJSONSerialization dataWithJSONObject:m options:0 error:NULL];
-    return out;
+    return [NSJSONSerialization dataWithJSONObject:m options:0 error:NULL];
 }
 
-// ==================== 第 1 层：setHTTPBody: ====================
+// ==================== 唯一的 hook ====================
 
-@interface NSMutableURLRequest (JBLayer1)
+@interface NSMutableURLRequest (JBHook)
 @end
 
-@implementation NSMutableURLRequest (JBLayer1)
+@implementation NSMutableURLRequest (JBHook)
 
-+ (void)jb_install1 {
++ (void)jb_install {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Class cls = [NSMutableURLRequest class];
@@ -129,136 +104,52 @@ static NSData *JBRewriteBody(NSData *body) {
         Method s = class_getInstanceMethod(cls, @selector(jb_sw_setHTTPBody:));
         if (o && s) {
             method_exchangeImplementations(o, s);
-            JBLog(@"L1 ok: setHTTPBody:");
+            NSLog(@"[JB] hook installed: setHTTPBody:");
         } else {
-            JBLog(@"L1 FAIL: setHTTPBody:");
+            NSLog(@"[JB] hook FAILED: setHTTPBody:");
+            kJBEnabled = NO;
         }
     });
 }
 
 - (void)jb_sw_setHTTPBody:(NSData *)body {
+    if (!kJBEnabled) {
+        [self jb_sw_setHTTPBody:body];
+        return;
+    }
+
+    NSData *rewritten = nil;
     @try {
-        if (JBIsTargetURL([self URL])) {
-            NSData *nd = JBRewriteBody(body);
-            if (nd) {
-                [self jb_sw_setHTTPBody:nd];
-                [self setValue:[NSString stringWithFormat:@"%lu",
-                                (unsigned long)[nd length]]
-                        forHTTPHeaderField:@"Content-Length"];
-                JBLog(@"L1 rewrote %lu -> %lu", (unsigned long)[body length],
-                      (unsigned long)[nd length]);
-                return;
-            }
+        if (JBIsTarget([self URL])) {
+            rewritten = JBRewrite(body);
         }
-    } @catch (__unused NSException *e) { }
-    [self jb_sw_setHTTPBody:body];
-}
+    } @catch (__unused NSException *e) {
+        rewritten = nil;
+    }
 
-@end
+    if (!rewritten) {
+        [self jb_sw_setHTTPBody:body];   // 原路径
+        return;
+    }
 
-// ==================== 第 2 层：dataTaskWithRequest: ====================
-
-@interface NSURLSession (JBLayer2)
-@end
-
-@implementation NSURLSession (JBLayer2)
-
-+ (void)jb_install2 {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        Class cls = [NSURLSession class];
-        SEL sel = @selector(dataTaskWithRequest:completionHandler:);
-        SEL swz = @selector(jb_sw_dataTaskWithRequest:completionHandler:);
-        Method o = class_getInstanceMethod(cls, sel);
-        Method s = class_getInstanceMethod(cls, swz);
-        if (o && s) {
-            method_exchangeImplementations(o, s);
-            JBLog(@"L2 ok: dataTaskWithRequest:");
-        } else {
-            JBLog(@"L2 FAIL: dataTaskWithRequest:");
-        }
-    });
-}
-
-- (NSURLSessionDataTask *)jb_sw_dataTaskWithRequest:(NSURLRequest *)request
-                                  completionHandler:(void (^)(NSData *,
-                                                             NSURLResponse *,
-                                                             NSError *))handler {
-    NSURLRequest *finalReq = request;
     @try {
-        if (JBIsTargetURL([request URL]) && [request HTTPBody]) {
-            NSData *nd = JBRewriteBody([request HTTPBody]);
-            if (nd) {
-                NSMutableURLRequest *m = [request mutableCopy];
-                [m setHTTPBody:nd];
-                [m setValue:[NSString stringWithFormat:@"%lu",
-                             (unsigned long)[nd length]]
-                    forHTTPHeaderField:@"Content-Length"];
-                finalReq = m;
-                JBLog(@"L2 rewrote dataTask");
-            }
-        }
-    } @catch (__unused NSException *e) { }
-    return [self jb_sw_dataTaskWithRequest:finalReq completionHandler:handler];
+        [self jb_sw_setHTTPBody:rewritten];
+        // 不设 Content-Length —— NSURLSession 会自己算，
+        // 手动设置反而与 HTTP/2 分包冲突。
+        JBLog(@"rewrote %lu -> %lu", (unsigned long)body.length,
+              (unsigned long)rewritten.length);
+    } @catch (__unused NSException *e) {
+        // 回退到原 body，保证请求至少能发出去
+        @try { [self jb_sw_setHTTPBody:body]; } @catch (__unused NSException *x) { }
+    }
 }
 
 @end
-
-// ==================== 第 3 层：uploadTask fromData ====================
-
-@interface NSURLSession (JBLayer3)
-@end
-
-@implementation NSURLSession (JBLayer3)
-
-+ (void)jb_install3 {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        Class cls = [NSURLSession class];
-        SEL sel = @selector(uploadTaskWithRequest:fromData:completionHandler:);
-        SEL swz = @selector(jb_sw_uploadTaskWithRequest:fromData:completionHandler:);
-        Method o = class_getInstanceMethod(cls, sel);
-        Method s = class_getInstanceMethod(cls, swz);
-        if (o && s) {
-            method_exchangeImplementations(o, s);
-            JBLog(@"L3 ok: uploadTask fromData");
-        } else {
-            JBLog(@"L3 skip: uploadTask");
-        }
-    });
-}
-
-- (NSURLSessionUploadTask *)jb_sw_uploadTaskWithRequest:(NSURLRequest *)request
-                                               fromData:(NSData *)bodyData
-                                      completionHandler:(void (^)(NSData *,
-                                                                  NSURLResponse *,
-                                                                  NSError *))handler {
-    NSData *finalData = bodyData;
-    @try {
-        if (JBIsTargetURL([request URL])) {
-            NSData *nd = JBRewriteBody(bodyData);
-            if (nd) {
-                finalData = nd;
-                JBLog(@"L3 rewrote upload");
-            }
-        }
-    } @catch (__unused NSException *e) { }
-    return [self jb_sw_uploadTaskWithRequest:request
-                                    fromData:finalData
-                           completionHandler:handler];
-}
-
-@end
-
-// ==================== 启动 ====================
 
 __attribute__((constructor))
 static void JBInit(void) {
     @autoreleasepool {
-        JBLog(@"loaded, pid=%d", (int)getpid());
-        [NSMutableURLRequest jb_install1];
-        [NSURLSession jb_install2];
-        [NSURLSession jb_install3];
-        JBLog(@"ready");
+        NSLog(@"[JB] v2 loaded");
+        [NSMutableURLRequest jb_install];
     }
 }
