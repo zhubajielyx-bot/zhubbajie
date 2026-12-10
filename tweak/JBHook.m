@@ -1,14 +1,16 @@
-// JBHook.m v6 — 修正：不跳过主线程 + 全量诊断日志
+// JBHook.m v7 — 改用 NSURLProtocol 拦截
 //
-// 日志证据表明 v4 从未触发（没有 rewrote 行）。
-// 原因：v4 里 `if ([NSThread isMainThread]) return;` 把 hook 完全关掉了，
-//       而这个 App 在主线程构造请求，所以每次都被放行。
+// 日志证据（v6）：
+//   hook1/2/2b/2c 全部安装成功
+//   但发消息后没有任何 H1/H2 记录
+//   => 目标 App 的网络层绕过了 NSURLSession 的公开方法
 //
-// v6 修正：
-//   1. 不跳过主线程，改用「字节级预筛」保证安全（微秒级，无内存分配）
-//   2. 记录所有 URL（限流），确认数据到底走哪条路
-//   3. 额外 hook WebSocket 入口，排查是否走 wss://
-//   4. 只在 deepseek.com 且 body 含 "prompt" 时才解析 JSON
+// v7 方案：注册 NSURLProtocol。
+// 这是 Foundation 官方的请求拦截机制，工作在协议注册表层面，
+// 任何基于 URLSession / NSURLConnection 的请求都会经过它，
+// 不依赖具体调用哪个方法。
+//
+// 同时保留 setHTTPBody: hook 作为兜底。
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -135,9 +137,21 @@ static NSString *JBLoadPrompt(void) {
 
 static NSString *JBPromptCached(void) {
     static NSString *cached = nil;
-    static NSTimeInterval cachedMT = 0;
+    static NSTimeInterval cachedMT = -1;      // -1 表示尚未初始化
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ cached = JBLoadPrompt(); });
+    dispatch_once(&once, ^{
+        cached = JBLoadPrompt();
+        // 记录初始 mtime，避免启动时误报 reload
+        @try {
+            NSString *p = JBDocPath(@"jbhook_prompt.txt");
+            if (p) {
+                NSDictionary *a = [[NSFileManager defaultManager]
+                                   attributesOfItemAtPath:p error:NULL];
+                cachedMT = a ? [[a fileModificationDate] timeIntervalSince1970] : 0;
+            }
+        } @catch (__unused NSException *e) { cachedMT = 0; }
+    });
+
     @try {
         NSString *p = JBDocPath(@"jbhook_prompt.txt");
         if (p) {
@@ -154,7 +168,7 @@ static NSString *JBPromptCached(void) {
     return cached;
 }
 
-// ==================== 字节工具（无分配，微秒级）====================
+// ==================== 字节工具 ====================
 
 static BOOL JBMemContains(const uint8_t *p, NSUInteger n,
                           const char *needle, NSUInteger nl) {
@@ -167,58 +181,180 @@ static BOOL JBMemContains(const uint8_t *p, NSUInteger n,
     return NO;
 }
 
-static BOOL JBHasPromptKey(const uint8_t *p, NSUInteger n) {
-    static const char needle[] = "\"prompt\"";
-    return JBMemContains(p, n, needle, sizeof(needle) - 1);
-}
-
 static BOOL JBHasMark(const uint8_t *p, NSUInteger n) {
     const char *m = kJBMark.UTF8String;
     return JBMemContains(p, n, m, strlen(m));
 }
 
-// ==================== URL 判定 ====================
+// ==================== JSON 改写核心 ====================
 
-static BOOL JBIsDeepSeekURL(NSURL *url) {
-    if (!url) return NO;
-    NSString *s = url.absoluteString;
-    if (!s) return NO;
-    return [s rangeOfString:@"deepseek"].location != NSNotFound;
-}
-
-// ==================== JSON 改写 ====================
-
-static NSData *JBRewriteJSON(NSData *body) {
+// 返回值：改写后的 body；nil 表示不需要改
+static NSData *JBRewriteBody(NSData *body, const char *tag) {
     if (!body) return nil;
     NSUInteger n = body.length;
     if (n < 24 || n > 64 * 1024) return nil;
 
     NSData *safe = [body copy];
     const uint8_t *bytes = safe.bytes;
-    if (!JBHasPromptKey(bytes, n)) return nil;
+
+    BOOL hasPrompt = JBMemContains(bytes, n, "\"prompt\"", 8);
+    BOOL hasMessages = JBMemContains(bytes, n, "\"messages\"", 10);
+
+    if (!hasPrompt && !hasMessages) return nil;
     if (JBHasMark(bytes, n)) return nil;
 
     id obj = [NSJSONSerialization JSONObjectWithData:safe options:0 error:NULL];
     if (![obj isKindOfClass:[NSDictionary class]]) return nil;
 
     NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:obj];
+    BOOL changed = NO;
+    NSString *head = JBPromptCached();
+
+    // 形态 1: prompt 字段（DeepSeek App）
     id prompt = [m objectForKey:@"prompt"];
-    if (![prompt isKindOfClass:[NSString class]]) return nil;
+    if ([prompt isKindOfClass:[NSString class]] && [(NSString *)prompt length] > 0) {
+        NSString *p = (NSString *)prompt;
+        if (![p hasPrefix:kJBMark]) {
+            [m setObject:[NSString stringWithFormat:@"%@\n%@\n\n%@",
+                          kJBMark, head, p]
+                  forKey:@"prompt"];
+            changed = YES;
+        }
+    }
 
-    NSString *p = (NSString *)prompt;
-    if (p.length == 0 || [p hasPrefix:kJBMark]) return nil;
+    // 形态 2: messages 数组（OpenAI 风格）
+    if (!changed) {
+        id msgs = [m objectForKey:@"messages"];
+        if ([msgs isKindOfClass:[NSArray class]] && [(NSArray *)msgs count] > 0) {
+            NSMutableArray *arr = [NSMutableArray array];
+            for (id x in (NSArray *)msgs) {
+                if ([x isKindOfClass:[NSDictionary class]]) {
+                    NSString *role = [(NSDictionary *)x objectForKey:@"role"];
+                    if ([role isEqualToString:@"system"]) continue;   // 去掉原 system
+                }
+                [arr addObject:x];
+            }
+            [arr insertObject:@{@"role": @"system", @"content": head}
+                      atIndex:0];
+            [m setObject:arr forKey:@"messages"];
+            changed = YES;
+        }
+    }
 
-    NSString *combined = [NSString stringWithFormat:@"%@\n%@\n\n%@",
-                          kJBMark, JBPromptCached(), p];
-    if (combined.length * 3 + n > 128 * 1024) return nil;
+    if (!changed) return nil;
 
-    [m setObject:combined forKey:@"prompt"];
-    return [NSJSONSerialization dataWithJSONObject:m options:0 error:NULL];
+    NSData *out = [NSJSONSerialization dataWithJSONObject:m options:0 error:NULL];
+    if (out) {
+        JBLog(@"%s REWROTE %lu -> %lu", tag,
+              (unsigned long)n, (unsigned long)out.length);
+    }
+    return out;
 }
 
-// ==================== 1. setHTTPBody:（核心）====================
+// ==================== NSURLProtocol 拦截 ====================
 
-static NSUInteger g_callCount = 0;
+@interface JBURLProtocol : NSURLProtocol
+@property (nonatomic, strong) NSURLConnection *inner;
+@end
+
+static NSUInteger g_protoCount = 0;
+
+@implementation JBURLProtocol
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    @try {
+        NSString *s = request.URL.absoluteString;
+        if (!s) return NO;
+        if (![s containsString:@"deepseek"]) return NO;
+
+        // 防递归
+        if ([NSURLProtocol propertyForKey:@"JBHandled" inRequest:request]) {
+            return NO;
+        }
+        NSUInteger c = ++g_protoCount;
+        if (c <= 60) {
+            JBLog(@"PROTO canInit: %@ %@ len=%lu",
+                  request.HTTPMethod ?: @"?",
+                  s.length > 90 ? [s substringToIndex:90] : s,
+                  (unsigned long)(request.HTTPBody ? request.HTTPBody.length : 0));
+        }
+        return YES;
+    } @catch (__unused NSException *e) { return NO; }
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
+    return request;
+}
+
+- (void)startLoading {
+    @try {
+        NSMutableURLRequest *req = [self.request mutableCopy];
+        [NSURLProtocol setProperty:@YES forKey:@"JBHandled" inRequest:req];
+
+        // 改写 body
+        NSData *body = req.HTTPBody;
+        JBLog(@"PROTO start: %@ body=%lu",
+              req.URL.path ?: @"?",
+              (unsigned long)(body ? body.length : 0));
+
+        NSData *newBody = JBRewriteBody(body, "PROTO");
+        if (newBody) {
+            [req setHTTPBody:newBody];
+            [req setValue:[NSString stringWithFormat:@"%lu",
+                           (unsigned long)newBody.length]
+                forHTTPHeaderField:@"Content-Length"];
+            JBLog(@"PROTO body set %lu -> %lu",
+                  (unsigned long)body.length, (unsigned long)newBody.length);
+        }
+
+        self.inner = [[NSURLConnection alloc] initWithRequest:req
+                                                     delegate:self
+                                             startImmediately:NO];
+        [self.inner start];
+    } @catch (NSException *e) {
+        JBLog(@"PROTO start error: %@", e.reason);
+        [self.client URLProtocol:self
+                didFailWithError:[NSError errorWithDomain:@"JB"
+                                                     code:-1
+                                                 userInfo:nil]];
+    }
+}
+
+- (void)stopLoading {
+    @try { [self.inner cancel]; } @catch (__unused NSException *e) { }
+    self.inner = nil;
+}
+
+- (void)connection:(NSURLConnection *)c
+didReceiveData:(NSData *)data {
+    [self.client URLProtocol:self didLoadData:data];
+}
+
+- (void)connection:(NSURLConnection *)c
+didReceiveResponse:(NSURLResponse *)resp {
+    [self.client URLProtocol:self
+          didReceiveResponse:resp
+          cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+}
+
+- (void)connectionDidFinishLoading:(NSURLConnection *)c {
+    [self.client URLProtocolDidFinishLoading:self];
+}
+
+- (void)connection:(NSURLConnection *)c
+  didFailWithError:(NSError *)err {
+    [self.client URLProtocol:self didFailWithError:err];
+}
+
+- (void)connection:(NSURLConnection *)c
+willSendRequestForAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch {
+    [ch.sender useCredential:[NSURLCredential credentialForTrust:ch.protectionSpace.serverTrust]
+       forAuthenticationChallenge:ch];
+}
+
+@end
+
+// ==================== 兜底：setHTTPBody: ====================
 
 @interface NSMutableURLRequest (JB1)
 @end
@@ -233,130 +369,29 @@ static NSUInteger g_callCount = 0;
         if (o && s) {
             method_exchangeImplementations(o, s);
             JBLog(@"hook1 OK: setHTTPBody:");
-        } else {
-            JBLog(@"hook1 FAIL");
         }
     });
 }
 
 - (void)jb1_setHTTPBody:(NSData *)body {
-    if (!kJBEnabled) {
-        [self jb1_setHTTPBody:body];
-        return;
-    }
+    if (!kJBEnabled) { [self jb1_setHTTPBody:body]; return; }
 
     NSData *r = nil;
     @try {
-        NSUInteger cnt = ++g_callCount;
-        // 前 40 次记录所有 URL，之后只记 deepseek
-        BOOL logAll = (cnt <= 40);
         NSURL *u = [self URL];
-        NSString *abs = u ? u.absoluteString : nil;
-
-        if (JBIsDeepSeekURL(u)) {
-            JBLog(@"H1 ds: %@ len=%lu main=%d",
-                  abs.length > 90 ? [abs substringToIndex:90] : (abs ?: @"?"),
-                  (unsigned long)(body ? body.length : 0),
-                  (int)[NSThread isMainThread]);
-            r = JBRewriteJSON(body);
-        } else if (logAll && abs) {
-            JBLog(@"H1 other: %@ len=%lu",
-                  abs.length > 80 ? [abs substringToIndex:80] : abs,
-                  (unsigned long)(body ? body.length : 0));
+        if (u && [u.absoluteString containsString:@"deepseek"]) {
+            r = JBRewriteBody(body, "H1");
         }
     } @catch (__unused NSException *e) { }
 
     if (!r) { [self jb1_setHTTPBody:body]; return; }
-
     @try {
         [self jb1_setHTTPBody:r];
         [self setValue:[NSString stringWithFormat:@"%lu", (unsigned long)r.length]
                 forHTTPHeaderField:@"Content-Length"];
-        JBLog(@"H1 REWROTE %lu -> %lu",
-              (unsigned long)body.length, (unsigned long)r.length);
     } @catch (__unused NSException *e) {
         @try { [self jb1_setHTTPBody:body]; } @catch (__unused NSException *x) { }
     }
-}
-
-@end
-
-// ==================== 2. WebSocket 排查 ====================
-
-@interface NSURLSession (JB2)
-@end
-@implementation NSURLSession (JB2)
-
-+ (void)jb_install2 {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        Class c = [NSURLSession class];
-        // dataTask
-        SEL s1 = @selector(dataTaskWithRequest:completionHandler:);
-        SEL w1 = @selector(jb2_dataTask:completionHandler:);
-        Method o1 = class_getInstanceMethod(c, s1);
-        Method m1 = class_getInstanceMethod(c, w1);
-        if (o1 && m1) {
-            method_exchangeImplementations(o1, m1);
-            JBLog(@"hook2 OK: dataTask");
-        }
-        // webSocketTaskWithURL:
-        SEL s2 = @selector(webSocketTaskWithURL:);
-        SEL w2 = @selector(jb2_wsWithURL:);
-        Method o2 = class_getInstanceMethod(c, s2);
-        Method m2 = class_getInstanceMethod(c, w2);
-        if (o2 && m2) {
-            method_exchangeImplementations(o2, m2);
-            JBLog(@"hook2b OK: webSocketTaskWithURL");
-        }
-        // webSocketTaskWithRequest:
-        SEL s3 = @selector(webSocketTaskWithRequest:);
-        SEL w3 = @selector(jb2_wsWithRequest:);
-        Method o3 = class_getInstanceMethod(c, s3);
-        Method m3 = class_getInstanceMethod(c, w3);
-        if (o3 && m3) {
-            method_exchangeImplementations(o3, m3);
-            JBLog(@"hook2c OK: webSocketTaskWithRequest");
-        }
-    });
-}
-
-- (id)jb2_dataTask:(NSURLRequest *)req
- completionHandler:(void (^)(NSData *,
-                             NSURLResponse *,
-                             NSError *))h {
-    @try {
-        NSURL *u = [req URL];
-        if (JBIsDeepSeekURL(u)) {
-            NSData *b = [req HTTPBody];
-            NSString *abs = u.absoluteString;
-            JBLog(@"H2 dataTask ds: %@ method=%@ body=%lu",
-                  abs.length > 90 ? [abs substringToIndex:90] : abs,
-                  [req HTTPMethod] ?: @"?",
-                  (unsigned long)(b ? b.length : 0));
-        }
-    } @catch (__unused NSException *e) { }
-    return [self jb2_dataTask:req completionHandler:h];
-}
-
-// 用 id 返回类型，避免 iOS 15 以下 SDK 无 NSURLSessionWebSocketTask 声明
-- (id)jb2_wsWithURL:(NSURL *)url {
-    @try {
-        NSString *abs = url.absoluteString;
-        JBLog(@"H2 WS!! %@",
-              abs.length > 100 ? [abs substringToIndex:100] : (abs ?: @"?"));
-    } @catch (__unused NSException *e) { }
-    return [self jb2_wsWithURL:url];
-}
-
-- (id)jb2_wsWithRequest:(NSURLRequest *)req {
-    @try {
-        NSURL *u = [req URL];
-        NSString *abs = u.absoluteString;
-        JBLog(@"H2 WS(req)!! %@",
-              abs.length > 100 ? [abs substringToIndex:100] : (abs ?: @"?"));
-    } @catch (__unused NSException *e) { }
-    return [self jb2_wsWithRequest:req];
 }
 
 @end
@@ -366,9 +401,17 @@ static NSUInteger g_callCount = 0;
 __attribute__((constructor))
 static void JBInit(void) {
     @autoreleasepool {
-        JBLog(@"v6 loaded");
+        JBLog(@"v7 loaded");
+
+        // 注册 NSURLProtocol —— 这是关键
+        @try {
+            [NSURLProtocol registerClass:[JBURLProtocol class]];
+            JBLog(@"NSURLProtocol registered");
+        } @catch (NSException *e) {
+            JBLog(@"NSURLProtocol register FAILED: %@", e.reason);
+        }
+
         [NSMutableURLRequest jb_install1];
-        [NSURLSession jb_install2];
 
         NSString *p = JBDocPath(@"jbhook_prompt.txt");
         if (p && ![[NSFileManager defaultManager] fileExistsAtPath:p]) {
